@@ -1,0 +1,215 @@
+---
+- name: Ensure target host is Debian or Ubuntu
+  ansible.builtin.assert:
+    that:
+      - ansible_os_family == "Debian"
+    fail_msg: "Unsupported OS family '{{ ansible_os_family }}' on {{ inventory_hostname }}. Debian/Ubuntu is required."
+
+- name: Resolve host network identity and target hostname
+  ansible.builtin.set_fact:
+    target_hostname: "{{ node_hostname | default(inventory_hostname) }}"
+    node_primary_interface: "{{ primary_interface }}"
+    node_ip: >-
+      {{
+        ansible_host
+        if (ansible_host is defined and (ansible_host is match('^([0-9]{1,3}\\.){3}[0-9]{1,3}$')))
+        else ansible_default_ipv4.address
+      }}
+
+- name: Verify primary IPv4 interface and static IP assignment
+  ansible.builtin.assert:
+    that:
+      - node_primary_interface | default('') | length > 0
+      - node_ip | default('') | length > 0
+      - node_ip in (ansible_all_ipv4_addresses | default([]))
+    fail_msg: >-
+      Host {{ inventory_hostname }} failed static IP / interface validation:
+      node_primary_interface={{ node_primary_interface | default('UNSET') }},
+      node_ip={{ node_ip | default('UNSET') }},
+      host_ips={{ ansible_all_ipv4_addresses | default([]) }}.
+
+- name: Verify network reachability to primary control-plane node
+  ansible.builtin.wait_for:
+    host: "{{ hostvars[groups['control_plane'][0]]['node_ip'] }}"
+    port: 22
+    timeout: 5
+  when: inventory_hostname != groups['control_plane'][0]
+
+- name: Configure system hostname
+  ansible.builtin.hostname:
+    name: "{{ target_hostname }}"
+
+- name: Ensure local hostname resolves in /etc/hosts
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: '^127\.0\.1\.1\s+'
+    line: "127.0.1.1\t{{ target_hostname }}"
+    state: present
+
+- name: Populate cluster node entries in /etc/hosts
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} ANSIBLE MANAGED K3S CLUSTER HOSTS"
+    block: |
+      {% for host in (groups['control_plane'] | union(groups['workers'] | default([]))) %}
+      {{ hostvars[host]['node_ip'] }} {{ hostvars[host]['target_hostname'] }}
+      {% endfor %}
+
+- name: Check whether swap is currently active
+  ansible.builtin.command: swapon --show --noheadings
+  register: swap_status
+  changed_when: false
+
+- name: Disable active swap immediately
+  ansible.builtin.command: swapoff -a
+  when: swap_status.stdout | trim | length > 0
+  changed_when: true
+
+- name: Comment out swap entries in /etc/fstab
+  ansible.builtin.replace:
+    path: /etc/fstab
+    regexp: '^([^#\s]+\s+\S+\s+swap\s+.*)$'
+    replace: '# \1'
+
+- name: Ensure required kernel modules are loaded at boot
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/k3s.conf
+    mode: "0644"
+    content: |
+      overlay
+      br_netfilter
+      iscsi_tcp
+  register: k3s_modules_conf
+
+- name: Load required kernel modules immediately
+  ansible.builtin.command: "modprobe {{ item }}"
+  loop:
+    - overlay
+    - br_netfilter
+    - iscsi_tcp
+  register: modprobe_result
+  changed_when: false
+
+- name: Configure Kubernetes sysctl parameters
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/99-k3s.conf
+    mode: "0644"
+    content: |
+      net.ipv4.ip_forward = 1
+      net.bridge.bridge-nf-call-iptables = 1
+      net.bridge.bridge-nf-call-ip6tables = 1
+  notify: Reload sysctl
+
+- name: Install required base OS and storage prerequisites
+  ansible.builtin.apt:
+    name: "{{ k3s_prereq_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Enable and start iscsid service for Longhorn
+  ansible.builtin.systemd:
+    name: iscsid
+    enabled: true
+    state: started
+
+- name: Check for laptop battery presence in /sys/class/power_supply/BAT*
+  ansible.builtin.find:
+    paths: /sys/class/power_supply
+    patterns: "BAT*"
+    file_type: any
+  register: laptop_battery_check
+
+- name: Set laptop hardware fact
+  ansible.builtin.set_fact:
+    is_laptop: "{{ (laptop_battery_check.matched | int) > 0 }}"
+
+- name: Configure systemd-logind to ignore lid switch on laptops
+  ansible.builtin.lineinfile:
+    path: /etc/systemd/logind.conf
+    regexp: "^{{ item.regexp }}"
+    line: "{{ item.line }}"
+    state: present
+  loop:
+    - { regexp: '#?HandleLidSwitch=.*', line: 'HandleLidSwitch=ignore' }
+    - { regexp: '#?HandleLidSwitchExternalPower=.*', line: 'HandleLidSwitchExternalPower=ignore' }
+    - { regexp: '#?HandleLidSwitchDocked=.*', line: 'HandleLidSwitchDocked=ignore' }
+  when: is_laptop | bool
+  notify: Restart systemd-logind
+
+- name: Flush handlers before cluster setup
+  ansible.builtin.meta: flush_handlers
+
+- name: Auto-detect disk type (ssd vs hdd) from /sys/block/*/queue/rotational
+  ansible.builtin.shell: |
+    set -euo pipefail
+    resolve_rotational() {
+      local dev="$1"
+      if [ -f "/sys/block/${dev}/queue/rotational" ]; then
+        cat "/sys/block/${dev}/queue/rotational"
+        return 0
+      fi
+      return 1
+    }
+
+    # First check physical disk backing / (root filesystem)
+    root_src=$(findmnt -no SOURCE / 2>/dev/null || true)
+    if [ -n "$root_src" ] && [ -b "$root_src" ]; then
+      base_dev=$(lsblk -no PKNAME "$root_src" 2>/dev/null | head -n1 || true)
+      if [ -z "$base_dev" ]; then
+        base_dev=$(basename "$root_src")
+      fi
+      # Handle dm-* (LVM/LUKS) by inspecting first underlying slave
+      if [[ "$base_dev" == dm-* ]] && [ -d "/sys/block/${base_dev}/slaves" ]; then
+        slave=$(ls "/sys/block/${base_dev}/slaves" 2>/dev/null | head -n1 || true)
+        if [ -n "$slave" ]; then
+          parent=$(lsblk -no PKNAME "/dev/${slave}" 2>/dev/null | head -n1 || true)
+          base_dev="${parent:-$slave}"
+        fi
+      fi
+      if rota=$(resolve_rotational "$base_dev"); then
+        if [ "$rota" = "0" ]; then
+          echo "ssd"
+          exit 0
+        elif [ "$rota" = "1" ]; then
+          echo "hdd"
+          exit 0
+        fi
+      fi
+    fi
+
+    # Fallback: scan all physical block devices in /sys/block/*/queue/rotational
+    found_hdd=0
+    for rota_file in /sys/block/*/queue/rotational; do
+      [ -f "$rota_file" ] || continue
+      dev_name=$(basename "$(dirname "$(dirname "$rota_file")")")
+      case "$dev_name" in
+        loop*|ram*|zram*|sr*|fd*|dm-*) continue ;;
+      esac
+      rota=$(cat "$rota_file" 2>/dev/null || echo "1")
+      if [ "$rota" = "0" ]; then
+        echo "ssd"
+        exit 0
+      fi
+      found_hdd=1
+    done
+
+    if [ "$found_hdd" -eq 1 ]; then
+      echo "hdd"
+    else
+      echo "hdd"
+    fi
+  args:
+    executable: /bin/bash
+  register: disk_type_cmd
+  changed_when: false
+
+- name: Record detected disk-type hardware attribute
+  ansible.builtin.set_fact:
+    host_disk_type: "{{ disk_type_cmd.stdout | trim }}"
+
+- name: Display detected host hardware summary
+  ansible.builtin.debug:
+    msg: >-
+      {{ target_hostname }} ({{ node_ip }}) -> iface={{ node_primary_interface }},
+      disk-type={{ host_disk_type }}, laptop={{ is_laptop }}

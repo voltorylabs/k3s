@@ -1,0 +1,68 @@
+---
+# =============================================================================
+# Network & Cluster Configuration
+# =============================================================================
+
+# Control-plane Virtual IP (VIP) managed by kube-vip (ARP + leader election).
+# Used when control_plane has 3 or more odd hosts. Ignored when count == 1.
+# Must be an unused static IP on the same L2 subnet as control_plane nodes.
+k3s_control_plane_vip: "192.168.1.100"
+
+# MetalLB LoadBalancer IP pool (range "start-end" or CIDR "192.168.1.200/28").
+# Must NOT overlap with DHCP range, node IPs, or k3s_control_plane_vip.
+metallb_ip_pool: "192.168.1.200-192.168.1.220"
+
+# Primary network interface name (auto-detected per host via ansible_default_ipv4.interface).
+# Can be overridden per host in inventory.ini or host_vars/<host>.yml.
+primary_interface: "{{ k3s_network_interface | default(ansible_default_ipv4.interface) }}"
+
+# K3s cluster token:
+# 1. Reads K3S_TOKEN from environment if set (or override here / via Ansible Vault).
+# 2. If empty, reads existing /var/lib/rancher/k3s/server/node-token on control_plane[0]
+#    or generates a persistent random token in `k3s_token_file` on first run.
+k3s_token: "{{ lookup('env', 'K3S_TOKEN') | default('', true) }}"
+k3s_token_file: "{{ playbook_dir }}/.k3s_token"
+
+# =============================================================================
+# Longhorn Storage Configuration
+# =============================================================================
+
+# Automatically cap default replica count at min(2, total_nodes).
+longhorn_total_nodes: "{{ (groups['control_plane'] | default([])) | union(groups['workers'] | default([])) | length }}"
+longhorn_default_replica_count: "{{ [2, (longhorn_total_nodes | int)] | min }}"
+
+# Host directory used by Longhorn for persistent volume replicas.
+longhorn_data_path: "/var/lib/longhorn"
+
+# =============================================================================
+# Component Versions & Local Output
+# =============================================================================
+
+# Pin a specific K3s version (e.g. "v1.31.4+k3s1") or leave empty for latest stable.
+k3s_version: ""
+
+# kube-vip image tag (leave empty to auto-resolve latest release from GitHub,
+# with fallback to kube_vip_fallback_version if offline/rate-limited).
+kube_vip_version: ""
+kube_vip_fallback_version: "v0.8.9"
+# Optional explicit interface for kube-vip DaemonSet; leave empty to use the
+# uniform control-plane interface or auto-detect per node when NIC names differ.
+kube_vip_interface: ""
+
+# Optional Helm chart version pins (leave empty for latest chart version).
+metallb_chart_version: ""
+longhorn_chart_version: ""
+
+# Local path where the rewritten kubeconfig will be saved on the Ansible controller.
+local_kubeconfig_path: "{{ playbook_dir }}/kubeconfig"
+
+# Apt prerequisite packages required across all Debian/Ubuntu nodes.
+k3s_prereq_packages:
+  - curl
+  - open-iscsi
+  - nfs-common
+  - jq
+  - ca-certificates
+  - gnupg
+  - apt-transport-https
+  - util-linux

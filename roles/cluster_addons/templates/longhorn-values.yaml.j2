@@ -1,0 +1,16 @@
+defaultSettings:
+  createDefaultDiskLabeledNodes: true
+  defaultDataPath: "{{ longhorn_data_path }}"
+  defaultReplicaCount: {{ longhorn_default_replica_count | int }}
+
+persistence:
+  defaultClass: true
+  defaultClassReplicaCount: {{ longhorn_default_replica_count | int }}
+{% if prefer_ssd_default_sc | bool %}
+  defaultNodeSelector:
+    enable: true
+    selector: "ssd"
+  defaultDiskSelector:
+    enable: true
+    selector: "ssd"
+{% endif %}

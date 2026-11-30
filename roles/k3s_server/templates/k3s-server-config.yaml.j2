@@ -1,0 +1,20 @@
+{% if k3s_server_role == 'primary' and (is_ha_cluster | bool) %}
+cluster-init: true
+{% elif k3s_server_role == 'secondary' %}
+server: "https://{{ k3s_api_endpoint }}:6443"
+{% endif %}
+token: "{{ effective_k3s_token }}"
+node-name: "{{ target_hostname }}"
+node-ip: "{{ node_ip }}"
+flannel-iface: "{{ node_primary_interface }}"
+disable:
+  - servicelb
+tls-san:
+{% if is_ha_cluster | bool %}
+  - "{{ k3s_control_plane_vip }}"
+{% endif %}
+  - "{{ node_ip }}"
+  - "{{ target_hostname }}"
+node-label:
+  - "node-role=control-plane"
+  - "disk-type={{ host_disk_type }}"

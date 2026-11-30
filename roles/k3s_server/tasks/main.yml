@@ -1,0 +1,177 @@
+---
+- name: Check if K3s binary is already installed
+  ansible.builtin.stat:
+    path: /usr/local/bin/k3s
+  register: k3s_binary_stat
+
+- name: Check currently installed K3s version
+  ansible.builtin.command: /usr/local/bin/k3s --version
+  register: k3s_installed_version
+  changed_when: false
+  failed_when: false
+  when: k3s_binary_stat.stat.exists
+
+- name: Ensure /etc/rancher/k3s configuration directory exists
+  ansible.builtin.file:
+    path: /etc/rancher/k3s
+    state: directory
+    mode: "0755"
+
+- name: Render K3s server configuration (/etc/rancher/k3s/config.yaml)
+  ansible.builtin.template:
+    src: k3s-server-config.yaml.j2
+    dest: /etc/rancher/k3s/config.yaml
+    mode: "0600"
+  register: k3s_server_config
+  no_log: true
+
+- name: Ensure /var/lib/rancher/k3s/server/manifests directory exists
+  ansible.builtin.file:
+    path: /var/lib/rancher/k3s/server/manifests
+    state: directory
+    mode: "0755"
+
+- name: Resolve kube-vip version for HA control plane
+  when: is_ha_cluster | bool
+  block:
+    - name: Query latest kube-vip release tag from GitHub when unpinned
+      ansible.builtin.uri:
+        url: https://api.github.com/repos/kube-vip/kube-vip/releases/latest
+        return_content: true
+        timeout: 15
+      register: kube_vip_release_resp
+      delegate_to: localhost
+      become: false
+      run_once: true
+      failed_when: false
+      when: kube_vip_version | default('') | length == 0
+
+    - name: Set effective kube-vip image tag and interface
+      ansible.builtin.set_fact:
+        effective_kube_vip_version: >-
+          {{
+            kube_vip_version
+            if (kube_vip_version | default('') | length > 0)
+            else (
+              kube_vip_release_resp.json.tag_name
+              if (kube_vip_release_resp is defined and (kube_vip_release_resp.status | default(0)) == 200 and (kube_vip_release_resp.json.tag_name | default('') | length > 0))
+              else kube_vip_fallback_version
+            )
+          }}
+        cp_unique_interfaces: >-
+          {{
+            groups['control_plane']
+            | map('extract', hostvars, 'node_primary_interface')
+            | unique
+            | list
+          }}
+        effective_kube_vip_interface: >-
+          {{
+            kube_vip_interface
+            if (kube_vip_interface | default('') | length > 0)
+            else (
+              (groups['control_plane'] | map('extract', hostvars, 'node_primary_interface') | unique | first)
+              if ((groups['control_plane'] | map('extract', hostvars, 'node_primary_interface') | unique | list | length) == 1)
+              else ''
+            )
+          }}
+
+    - name: Deploy kube-vip RBAC manifest for K3s auto-deploy
+      ansible.builtin.template:
+        src: kube-vip-rbac.yaml.j2
+        dest: /var/lib/rancher/k3s/server/manifests/kube-vip-rbac.yaml
+        mode: "0644"
+
+    - name: Deploy kube-vip DaemonSet manifest for K3s auto-deploy
+      ansible.builtin.template:
+        src: kube-vip-ds.yaml.j2
+        dest: /var/lib/rancher/k3s/server/manifests/kube-vip-ds.yaml
+        mode: "0644"
+
+- name: Remove kube-vip manifests when running single control-plane node
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /var/lib/rancher/k3s/server/manifests/kube-vip-rbac.yaml
+    - /var/lib/rancher/k3s/server/manifests/kube-vip-ds.yaml
+  when: not (is_ha_cluster | bool)
+
+- name: Determine whether K3s server installation or upgrade is required
+  ansible.builtin.set_fact:
+    k3s_needs_install: >-
+      {{
+        (not k3s_binary_stat.stat.exists)
+        or (
+          (k3s_version | default('') | length > 0)
+          and (k3s_version not in (k3s_installed_version.stdout | default('')))
+        )
+      }}
+
+- name: Download K3s install script
+  ansible.builtin.get_url:
+    url: https://get.k3s.io
+    dest: /tmp/k3s-install.sh
+    mode: "0700"
+  when: k3s_needs_install | bool
+
+- name: Install K3s server
+  ansible.builtin.command: /tmp/k3s-install.sh
+  environment:
+    INSTALL_K3S_EXEC: "server"
+    INSTALL_K3S_VERSION: "{{ k3s_version | default('', true) }}"
+  when: k3s_needs_install | bool
+  changed_when: true
+
+- name: Restart k3s service when configuration changed on an existing node
+  ansible.builtin.systemd:
+    name: k3s
+    state: restarted
+    daemon_reload: true
+  when:
+    - not (k3s_needs_install | bool)
+    - k3s_server_config.changed
+
+- name: Ensure k3s service is enabled and running
+  ansible.builtin.systemd:
+    name: k3s
+    enabled: true
+    state: started
+
+- name: Wait for local K3s API server to become ready
+  ansible.builtin.uri:
+    url: https://127.0.0.1:6443/readyz
+    validate_certs: false
+    status_code: [200, 401, 403]
+  register: local_api_ready
+  until: local_api_ready.status in [200, 401, 403]
+  retries: 36
+  delay: 5
+
+- name: Wait for node to register in Kubernetes API
+  ansible.builtin.command: "k3s kubectl get node {{ target_hostname }}"
+  register: cp_node_registered
+  until: cp_node_registered.rc == 0
+  retries: 24
+  delay: 5
+  changed_when: false
+
+- name: Wait for kube-vip DaemonSet and floating VIP in HA mode
+  when:
+    - k3s_server_role == 'primary'
+    - is_ha_cluster | bool
+  block:
+    - name: Wait for kube-vip DaemonSet pod to become Ready
+      ansible.builtin.command: >-
+        k3s kubectl -n kube-system rollout status daemonset/kube-vip-ds --timeout=180s
+      changed_when: false
+
+    - name: Verify control-plane VIP API endpoint is reachable
+      ansible.builtin.uri:
+        url: "https://{{ k3s_control_plane_vip }}:6443/readyz"
+        validate_certs: false
+        status_code: [200, 401, 403]
+      register: vip_api_ready
+      until: vip_api_ready.status in [200, 401, 403]
+      retries: 36
+      delay: 5

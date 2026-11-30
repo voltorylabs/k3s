@@ -1,0 +1,230 @@
+---
+- name: Build full cluster node list and storage topology counts
+  ansible.builtin.set_fact:
+    all_cluster_hosts: "{{ groups['control_plane'] | union(groups['workers'] | default([])) }}"
+    ssd_nodes: >-
+      {{
+        (groups['control_plane'] | union(groups['workers'] | default([])))
+        | map('extract', hostvars, 'host_disk_type')
+        | select('equalto', 'ssd')
+        | list
+        | length
+        | int
+      }}
+    hdd_nodes: >-
+      {{
+        (groups['control_plane'] | union(groups['workers'] | default([])))
+        | map('extract', hostvars, 'host_disk_type')
+        | select('equalto', 'hdd')
+        | list
+        | length
+        | int
+      }}
+
+- name: Determine Longhorn SSD preference policy
+  ansible.builtin.set_fact:
+    has_mixed_storage: "{{ (ssd_nodes | int > 0) and (hdd_nodes | int > 0) }}"
+    prefer_ssd_default_sc: >-
+      {{
+        (ssd_nodes | int > 0)
+        and (hdd_nodes | int > 0)
+        and ((ssd_nodes | int) >= (longhorn_default_replica_count | int))
+      }}
+
+- name: Wait for all cluster nodes to join and report Ready
+  ansible.builtin.command: >-
+    k3s kubectl wait --for=condition=Ready node/{{ hostvars[item]['target_hostname'] }} --timeout=180s
+  loop: "{{ all_cluster_hosts }}"
+  register: node_join_wait
+  until: node_join_wait.rc == 0
+  retries: 12
+  delay: 10
+  changed_when: false
+
+- name: Apply hardware and role labels to all nodes idempotently
+  ansible.builtin.command: >-
+    k3s kubectl label node {{ hostvars[item]['target_hostname'] }}
+    node-role={{ 'control-plane' if item in groups['control_plane'] else 'worker' }}
+    disk-type={{ hostvars[item]['host_disk_type'] }}
+    node.longhorn.io/create-default-disk=config
+    --overwrite
+  loop: "{{ all_cluster_hosts }}"
+  register: label_result
+  changed_when: "'labeled' in label_result.stdout and 'not labeled' not in label_result.stdout"
+
+- name: Annotate nodes with Longhorn disk-type tags before Longhorn deployment
+  ansible.builtin.command: >-
+    k3s kubectl annotate node {{ hostvars[item]['target_hostname'] }}
+    node.longhorn.io/default-node-tags='["{{ hostvars[item]['host_disk_type'] }}"]'
+    node.longhorn.io/default-disks-config='[{"path":"{{ longhorn_data_path }}","allowScheduling":true,"tags":["{{ hostvars[item]['host_disk_type'] }}"]}]'
+    --overwrite
+  loop: "{{ all_cluster_hosts }}"
+  register: annotate_result
+  changed_when: "'annotated' in annotate_result.stdout and 'not annotated' not in annotate_result.stdout"
+
+- name: Check if Helm is already installed
+  ansible.builtin.stat:
+    path: /usr/local/bin/helm
+  register: helm_binary_stat
+
+- name: Download Helm installer script
+  ansible.builtin.get_url:
+    url: https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3
+    dest: /tmp/get-helm-3.sh
+    mode: "0700"
+  when: not helm_binary_stat.stat.exists
+
+- name: Install Helm 3
+  ansible.builtin.command: /tmp/get-helm-3.sh
+  when: not helm_binary_stat.stat.exists
+  changed_when: true
+
+- name: Add required Helm repositories
+  ansible.builtin.command: "helm repo add {{ item.name }} {{ item.url }} --force-update"
+  loop:
+    - { name: metallb, url: "https://metallb.github.io/metallb" }
+    - { name: longhorn, url: "https://charts.longhorn.io" }
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+  changed_when: false
+
+- name: Update Helm repositories
+  ansible.builtin.command: helm repo update
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+  changed_when: false
+
+- name: Deploy MetalLB via Helm
+  ansible.builtin.command: >-
+    helm upgrade --install metallb metallb/metallb
+    --namespace metallb-system
+    --create-namespace
+    {% if metallb_chart_version | default('') | length > 0 %}--version {{ metallb_chart_version }}{% endif %}
+    --wait
+    --timeout 5m
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+  register: metallb_helm_result
+  changed_when: "'has been upgraded' in metallb_helm_result.stdout or 'has been installed' in metallb_helm_result.stdout"
+
+- name: Wait for MetalLB controller and speaker rollout
+  ansible.builtin.command: "{{ item }}"
+  loop:
+    - "k3s kubectl -n metallb-system rollout status deployment/metallb-controller --timeout=180s"
+    - "k3s kubectl -n metallb-system rollout status daemonset/metallb-speaker --timeout=180s"
+  changed_when: false
+
+- name: Render MetalLB IPAddressPool and L2Advertisement manifest
+  ansible.builtin.template:
+    src: metallb-config.yaml.j2
+    dest: /etc/rancher/k3s/metallb-config.yaml
+    mode: "0644"
+
+- name: Apply MetalLB IPAddressPool and L2Advertisement configuration
+  ansible.builtin.command: k3s kubectl apply -f /etc/rancher/k3s/metallb-config.yaml
+  register: metallb_apply_result
+  until: metallb_apply_result.rc == 0
+  retries: 12
+  delay: 10
+  changed_when: "'created' in metallb_apply_result.stdout or 'configured' in metallb_apply_result.stdout"
+
+- name: Render Longhorn Helm values file
+  ansible.builtin.template:
+    src: longhorn-values.yaml.j2
+    dest: /etc/rancher/k3s/longhorn-values.yaml
+    mode: "0644"
+
+- name: Deploy Longhorn via Helm
+  ansible.builtin.command: >-
+    helm upgrade --install longhorn longhorn/longhorn
+    --namespace longhorn-system
+    --create-namespace
+    -f /etc/rancher/k3s/longhorn-values.yaml
+    {% if longhorn_chart_version | default('') | length > 0 %}--version {{ longhorn_chart_version }}{% endif %}
+    --wait
+    --timeout 10m
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+  register: longhorn_helm_result
+  changed_when: "'has been upgraded' in longhorn_helm_result.stdout or 'has been installed' in longhorn_helm_result.stdout"
+
+- name: Deploy auxiliary StorageClass for mixed SSD/HDD clusters
+  when: has_mixed_storage | bool
+  block:
+    - name: Render mixed-storage auxiliary StorageClass manifest
+      ansible.builtin.template:
+        src: longhorn-extra-sc.yaml.j2
+        dest: /etc/rancher/k3s/longhorn-extra-sc.yaml
+        mode: "0644"
+
+    - name: Apply auxiliary Longhorn StorageClass
+      ansible.builtin.command: k3s kubectl apply -f /etc/rancher/k3s/longhorn-extra-sc.yaml
+      register: longhorn_sc_apply
+      changed_when: "'created' in longhorn_sc_apply.stdout or 'configured' in longhorn_sc_apply.stdout"
+
+- name: Read K3s kubeconfig from primary control plane
+  ansible.builtin.slurp:
+    src: /etc/rancher/k3s/k3s.yaml
+  register: remote_kubeconfig_raw
+
+- name: Write local kubeconfig with server address rewritten to cluster endpoint
+  ansible.builtin.copy:
+    content: >-
+      {{
+        (remote_kubeconfig_raw.content | b64decode)
+        | regex_replace('https://127\.0\.0\.1:6443', 'https://' ~ k3s_api_endpoint ~ ':6443')
+      }}
+    dest: "{{ local_kubeconfig_path }}"
+    mode: "0600"
+  delegate_to: localhost
+  become: false
+
+- name: Post-deploy health check — verify API endpoint is reachable from local controller
+  ansible.builtin.uri:
+    url: "https://{{ k3s_api_endpoint }}:6443/readyz"
+    validate_certs: false
+    status_code: [200, 401, 403]
+  delegate_to: localhost
+  become: false
+
+- name: Post-deploy health check — inspect all Kubernetes node statuses
+  ansible.builtin.command: k3s kubectl get nodes -o json
+  register: nodes_status_json
+  changed_when: false
+
+- name: Assert every node in inventory is Ready
+  vars:
+    parsed_nodes: "{{ nodes_status_json.stdout | from_json }}"
+  ansible.builtin.assert:
+    that:
+      - >-
+        (
+          parsed_nodes['items']
+          | selectattr('metadata.name', 'equalto', hostvars[item]['target_hostname'])
+          | map(attribute='status.conditions')
+          | flatten
+          | selectattr('type', 'equalto', 'Ready')
+          | selectattr('status', 'equalto', 'True')
+          | list
+          | length
+        ) == 1
+    fail_msg: "Node {{ hostvars[item]['target_hostname'] }} is NOT Ready after deployment."
+  loop: "{{ all_cluster_hosts }}"
+
+- name: Gather final cluster summary
+  ansible.builtin.command: k3s kubectl get nodes -o wide --show-labels
+  register: final_nodes_table
+  changed_when: false
+
+- name: Gather StorageClasses summary
+  ansible.builtin.command: k3s kubectl get storageclass
+  register: final_sc_table
+  changed_when: false
+
+- name: Print post-deploy cluster verification summary
+  ansible.builtin.debug:
+    msg:
+      - "Kubeconfig saved to: {{ local_kubeconfig_path }} (endpoint: https://{{ k3s_api_endpoint }}:6443)"
+      - "Longhorn replica count: {{ longhorn_default_replica_count }} (SSD nodes: {{ ssd_nodes }}, HDD nodes: {{ hdd_nodes }})"
+      - "{{ final_nodes_table.stdout_lines }}"
+      - "{{ final_sc_table.stdout_lines }}"

@@ -1,0 +1,7 @@
+inventory.ini
+kubeconfig
+.k3s_token
+*.retry
+.vault_pass
+__pycache__/
+*.pyc

@@ -1,0 +1,8 @@
+server: "https://{{ k3s_api_endpoint }}:6443"
+token: "{{ effective_k3s_token }}"
+node-name: "{{ target_hostname }}"
+node-ip: "{{ node_ip }}"
+flannel-iface: "{{ node_primary_interface }}"
+node-label:
+  - "node-role=worker"
+  - "disk-type={{ host_disk_type }}"

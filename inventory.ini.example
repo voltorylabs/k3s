@@ -1,0 +1,32 @@
+# =============================================================================
+# K3s Heterogeneous HA Cluster Inventory Template
+# =============================================================================
+# Copy this file to `inventory.ini` and replace hostnames, IPs, and SSH users.
+#
+# Quorum Rules (enforced automatically by site.yml):
+#   - [control_plane] MUST contain an ODD number of hosts (1, 3, 5, ...).
+#   - 1 control_plane host  -> Single-server K3s (no kube-vip VIP, agents use CP IP)
+#   - 3+ control_plane hosts -> Embedded etcd HA (--cluster-init) + kube-vip VIP
+#   - Even count (2, 4, ...) -> Playbook fails fast before making changes.
+#
+# Optional per-host variables:
+#   ansible_host=<STATIC_IP>          IP address used for SSH and K3s node-ip
+#   ansible_user=<SSH_USER>           SSH user with passwordless/sudo privileges
+#   node_hostname=<HOSTNAME>          Desired OS/Kubernetes hostname (defaults to inventory alias)
+#   k3s_network_interface=<IFACE>     Override auto-detected ansible_default_ipv4.interface
+# =============================================================================
+
+[control_plane]
+# SSD-backed mini PCs (must be odd count: 1, 3, 5, ...)
+mini-pc-01 ansible_host=192.168.1.101 ansible_user=ubuntu
+mini-pc-02 ansible_host=192.168.1.102 ansible_user=ubuntu
+mini-pc-03 ansible_host=192.168.1.103 ansible_user=ubuntu
+
+[workers]
+# Older laptops or additional worker nodes (0 or more hosts)
+laptop-01 ansible_host=192.168.1.111 ansible_user=ubuntu
+laptop-02 ansible_host=192.168.1.112 ansible_user=ubuntu
+
+[k3s_cluster:children]
+control_plane
+workers

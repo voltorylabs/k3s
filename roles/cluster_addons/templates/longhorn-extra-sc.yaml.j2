@@ -1,0 +1,31 @@
+{% if prefer_ssd_default_sc | bool %}
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: longhorn-any
+provisioner: driver.longhorn.io
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  numberOfReplicas: "{{ longhorn_default_replica_count }}"
+  staleReplicaTimeout: "30"
+  fromBackup: ""
+  fsType: "ext4"
+{% else %}
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: longhorn-ssd
+provisioner: driver.longhorn.io
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  numberOfReplicas: "{{ ssd_nodes }}"
+  staleReplicaTimeout: "30"
+  nodeSelector: "ssd"
+  diskSelector: "ssd"
+  fromBackup: ""
+  fsType: "ext4"
+{% endif %}

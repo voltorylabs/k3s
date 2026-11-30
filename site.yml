@@ -1,0 +1,216 @@
+---
+# =============================================================================
+# Play 1: Pre-flight Quorum & Variable Validation (fails fast before changes)
+# =============================================================================
+- name: Validate cluster topology and quorum requirements
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tags: [always, validate]
+  tasks:
+    - name: Compute control-plane and worker group counts
+      ansible.builtin.set_fact:
+        cp_hosts: "{{ groups['control_plane'] | default([]) }}"
+        worker_hosts: "{{ groups['workers'] | default([]) }}"
+        cp_count: "{{ (groups['control_plane'] | default([])) | length | int }}"
+        worker_count: "{{ (groups['workers'] | default([])) | length | int }}"
+
+    - name: Ensure at least one control_plane host is defined
+      ansible.builtin.assert:
+        that:
+          - cp_count | int >= 1
+        fail_msg: >-
+          Inventory group [control_plane] is empty. Define an odd number of
+          control-plane hosts (1, 3, 5, ...) in your inventory before running.
+
+    - name: Enforce odd-number Raft/etcd quorum on [control_plane]
+      ansible.builtin.assert:
+        that:
+          - (cp_count | int) % 2 == 1
+        fail_msg: >-
+          Invalid control_plane count ({{ cp_count }}): Raft/etcd quorum requires
+          an ODD number of control-plane nodes (1, 3, 5, ...). An even count
+          provides no extra fault tolerance and risks split-brain. Please move
+          one host from [control_plane] to [workers] or add another host to
+          [control_plane].
+
+    - name: Validate required network variables
+      ansible.builtin.assert:
+        that:
+          - metallb_ip_pool | default('') | length > 0
+          - (cp_count | int == 1) or (k3s_control_plane_vip | default('') | length > 0)
+        fail_msg: >-
+          Required network variables are missing. Ensure metallb_ip_pool and
+          (when control_plane >= 3) k3s_control_plane_vip are set in group_vars/all.yml.
+
+    - name: Display resolved cluster topology
+      ansible.builtin.debug:
+        msg:
+          - "Control-plane nodes ({{ cp_count }}): {{ cp_hosts }}"
+          - "Worker nodes ({{ worker_count }}): {{ worker_hosts }}"
+          - "HA mode (etcd + kube-vip): {{ (cp_count | int) >= 3 }}"
+          - "Longhorn default replica count: {{ longhorn_default_replica_count }}"
+
+# =============================================================================
+# Play 2: Base OS Preparation & Hardware Auto-Detection (All Nodes)
+# =============================================================================
+- name: Prepare Debian/Ubuntu base OS and detect hardware attributes
+  hosts: control_plane:workers
+  gather_facts: true
+  become: true
+  tags: [base, common]
+  roles:
+    - role: common
+
+# =============================================================================
+# Play 3: Resolve K3s Token & Control-Plane API Endpoint
+# =============================================================================
+- name: Resolve K3s cluster token and API endpoint
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tags: [always, token]
+  tasks:
+    - name: Determine cluster mode and API endpoint
+      ansible.builtin.set_fact:
+        first_cp_host: "{{ groups['control_plane'][0] }}"
+        cp_count: "{{ (groups['control_plane'] | length) | int }}"
+        is_ha_cluster: "{{ (groups['control_plane'] | length | int) >= 3 }}"
+        k3s_api_endpoint: >-
+          {{
+            k3s_control_plane_vip
+            if (groups['control_plane'] | length | int) >= 3
+            else hostvars[groups['control_plane'][0]]['node_ip']
+          }}
+
+    - name: Check if K3s node-token already exists on primary control plane
+      ansible.builtin.stat:
+        path: /var/lib/rancher/k3s/server/node-token
+      delegate_to: "{{ first_cp_host }}"
+      become: true
+      register: existing_cp_token_stat
+      when: k3s_token | default('') | length == 0
+
+    - name: Read existing K3s node-token from primary control plane
+      ansible.builtin.slurp:
+        src: /var/lib/rancher/k3s/server/node-token
+      delegate_to: "{{ first_cp_host }}"
+      become: true
+      register: existing_cp_token_raw
+      when:
+        - k3s_token | default('') | length == 0
+        - existing_cp_token_stat.stat.exists | default(false)
+
+    - name: Check if local persistent K3s token file exists
+      ansible.builtin.stat:
+        path: "{{ k3s_token_file }}"
+      register: local_token_stat
+      when:
+        - k3s_token | default('') | length == 0
+        - not (existing_cp_token_stat.stat.exists | default(false))
+
+    - name: Generate random K3s cluster token if none exists
+      ansible.builtin.shell: openssl rand -hex 24
+      register: generated_token
+      changed_when: true
+      when:
+        - k3s_token | default('') | length == 0
+        - not (existing_cp_token_stat.stat.exists | default(false))
+        - not (local_token_stat.stat.exists | default(false))
+
+    - name: Persist generated K3s token locally for idempotent re-runs
+      ansible.builtin.copy:
+        content: "{{ generated_token.stdout | trim }}\n"
+        dest: "{{ k3s_token_file }}"
+        mode: "0600"
+      when:
+        - generated_token is defined
+        - generated_token is not skipped
+
+    - name: Read local persistent K3s token file
+      ansible.builtin.slurp:
+        src: "{{ k3s_token_file }}"
+      register: local_token_raw
+      when:
+        - k3s_token | default('') | length == 0
+        - not (existing_cp_token_stat.stat.exists | default(false))
+
+    - name: Set effective cluster token fact
+      ansible.builtin.set_fact:
+        effective_k3s_token: >-
+          {{
+            (k3s_token | trim)
+            if (k3s_token | default('') | length > 0)
+            else (
+              (existing_cp_token_raw.content | b64decode | trim)
+              if (existing_cp_token_stat.stat.exists | default(false))
+              else (local_token_raw.content | b64decode | trim)
+            )
+          }}
+      no_log: true
+
+# =============================================================================
+# Play 4: Bootstrap Primary Control-Plane Node (and kube-vip if HA)
+# =============================================================================
+- name: Initialize primary control-plane node
+  hosts: control_plane[0]
+  gather_facts: false
+  become: true
+  tags: [k3s, control_plane]
+  vars:
+    k3s_server_role: primary
+    cp_count: "{{ hostvars['localhost']['cp_count'] | int }}"
+    is_ha_cluster: "{{ hostvars['localhost']['is_ha_cluster'] | bool }}"
+    k3s_api_endpoint: "{{ hostvars['localhost']['k3s_api_endpoint'] }}"
+    effective_k3s_token: "{{ hostvars['localhost']['effective_k3s_token'] }}"
+  roles:
+    - role: k3s_server
+
+# =============================================================================
+# Play 5: Join Secondary Control-Plane Nodes (only when N >= 3)
+# =============================================================================
+- name: Join remaining control-plane nodes in HA mode
+  hosts: control_plane[1:]
+  gather_facts: false
+  become: true
+  serial: 1
+  tags: [k3s, control_plane]
+  vars:
+    k3s_server_role: secondary
+    cp_count: "{{ hostvars['localhost']['cp_count'] | int }}"
+    is_ha_cluster: "{{ hostvars['localhost']['is_ha_cluster'] | bool }}"
+    k3s_api_endpoint: "{{ hostvars['localhost']['k3s_api_endpoint'] }}"
+    effective_k3s_token: "{{ hostvars['localhost']['effective_k3s_token'] }}"
+  roles:
+    - role: k3s_server
+
+# =============================================================================
+# Play 6: Join Worker Nodes
+# =============================================================================
+- name: Join worker nodes to K3s cluster
+  hosts: workers
+  gather_facts: false
+  become: true
+  tags: [k3s, workers]
+  vars:
+    k3s_api_endpoint: "{{ hostvars['localhost']['k3s_api_endpoint'] }}"
+    effective_k3s_token: "{{ hostvars['localhost']['effective_k3s_token'] }}"
+  roles:
+    - role: k3s_agent
+
+# =============================================================================
+# Play 7: Labels, Helm, MetalLB, Longhorn, Kubeconfig & Health Checks
+# =============================================================================
+- name: Configure cluster addons, storage, kubeconfig, and verify health
+  hosts: control_plane[0]
+  gather_facts: false
+  become: true
+  tags: [addons, metallb, longhorn, kubeconfig, verify]
+  vars:
+    cp_count: "{{ hostvars['localhost']['cp_count'] | int }}"
+    is_ha_cluster: "{{ hostvars['localhost']['is_ha_cluster'] | bool }}"
+    k3s_api_endpoint: "{{ hostvars['localhost']['k3s_api_endpoint'] }}"
+  roles:
+    - role: cluster_addons
